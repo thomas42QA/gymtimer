@@ -274,12 +274,14 @@ button:hover  { opacity: 0.85; }
 .btn-resume { background: #1565c0; }
 .btn-stop   { background: #b71c1c; }
 .btn-reset  { background: #1e1e1e; border: 1px solid #2a2a2a; }
+.btn-test   { background: #161616; border: 1px solid #2a2a2a; color: #bbb; font-size: 0.95rem;
+              padding: 9px 18px; margin-bottom: 12px; min-width: 0; box-shadow: none; }
 
 .tip {
   font-family: 'Share Tech Mono', monospace;
   font-size: 0.58rem;
   letter-spacing: 1.5px;
-  color: #272727;
+  color: #555;
   text-align: center;
   padding: 12px 20px;
   line-height: 1.7;
@@ -354,118 +356,187 @@ button:hover  { opacity: 0.85; }
 </div>
 
 <div class="tip" id="tip">
-  📲 INSTALLEER ALS APP: SAFARI → <strong style="color:#333">□↑</strong> → "ZET OP BEGINSCHERM"<br>
-  DAN WERKT AUDIO OOK ALS SCHERM DIMMT
+  <button class="btn-test" onclick="testSound()">🔊 TEST GELUID</button><br>
+  GELUID MIXT MET SPOTIFY · ZET JE TELEFOON NIET OP STIL<br>
+  LAAT DE APP OPEN TIJDENS JE WORKOUT (SCHERM BLIJFT AAN)
 </div>
 
 <script>
 /* ═══════════════════════════════════════════════════════════════
-   AUDIO ENGINE — Non-blocking 'ambient' mixing
+   AUDIO ENGINE
+   - Echte geluidssamples (sounds/*.wav) via Web Audio
+   - 'ambient' audiosessie: mixt met Spotify, muziek blijft spelen
+   - Geluiden worden vooraf op de audioklok ingepland → precies op tijd,
+     ook als de pagina even hapert
+   - Herstelt zichzelf als iOS de audio onderbreekt (bv. Spotify start/stopt)
 ═══════════════════════════════════════════════════════════════ */
-let AC = null;
-let audioUnlocked = false;
+const SOUND_FILES = {
+  tick: 'sounds/tick.wav',   // 3-2-1
+  go:   'sounds/go.wav',     // start WORK
+  rest: 'sounds/rest.wav',   // start REST
+  done: 'sounds/bell.wav'    // klaar
+};
+const FALLBACK = { tick:[1568,0.15], go:[2093,0.7], rest:[1047,0.6], done:[880,1.2] };
+
+let AC = null, master = null;
+const buffers = {};
+let scheduled = [];
 let keepAliveTimer = null;
 
+function setAmbientSession() {
+  // iOS 16.4+: mixen met andere audio i.p.v. Spotify te pauzeren
+  try { if (navigator.audioSession) navigator.audioSession.type = 'ambient'; } catch(e) {}
+}
+setAmbientSession();
+
 function ensureAudio() {
-  if (!AC) {
-    try {
-      // Forceer een AudioContext die expliciet met achtergrondmuziek mixt
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      AC = new AudioContextClass();
-    } catch(e) {
-      console.log("AudioContext initialisatie mislukt", e);
-    }
-  }
+  if (AC) return;
+  try {
+    setAmbientSession();
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    AC = new Ctx({ latencyHint: 'interactive' });
+    master = AC.createGain();
+    master.gain.value = 1;
+    master.connect(AC.destination);
+    let interrupted = false;
+    AC.onstatechange = () => {
+      if (AC.state !== 'running') { interrupted = true; if (isRunning) wakeAudio(); }
+      else if (interrupted) { interrupted = false; rescheduleAll(); }
+    };
+    loadSounds();
+  } catch(e) { console.log('AudioContext mislukt', e); }
+}
+
+function loadSounds() {
+  Object.entries(SOUND_FILES).forEach(([name, url]) => {
+    fetch(url)
+      .then(r => r.arrayBuffer())
+      .then(data => new Promise((ok, fail) => AC.decodeAudioData(data, ok, fail)))
+      .then(buf => { buffers[name] = buf; })
+      .catch(e => console.log('Geluid laden mislukt:', name, e));
+  });
+}
+
+function wakeAudio() {
+  ensureAudio();
+  if (AC && AC.state !== 'running') return AC.resume().catch(() => {});
+  return Promise.resolve();
+}
+
+// Elke aanraking is een kans voor iOS om audio te (her)activeren
+['pointerdown', 'touchend', 'click'].forEach(ev =>
+  document.addEventListener(ev, () => { ensureAudio(); wakeAudio(); }, { passive: true, capture: true })
+);
+
+function unlockAudio() {
+  ensureAudio();
+  if (!AC) return;
+  wakeAudio();
+  try { // stille buffer binnen de tik: iOS-ontgrendeling
+    const src = AC.createBufferSource();
+    src.buffer = AC.createBuffer(1, 1, AC.sampleRate);
+    src.connect(master);
+    src.start(0);
+  } catch(e) {}
+  startKeepAlive();
 }
 
 function keepAlive() {
   if (!AC || !isRunning) return;
-  
-  // Voorkom dat de browser in slaap valt zonder de audio-focus te kapen
+  if (AC.state !== 'running') wakeAudio();
   try {
-    const buf = AC.createBuffer(1, 1, AC.sampleRate || 44100);
     const src = AC.createBufferSource();
-    src.buffer = buf;
-    src.connect(AC.destination);
+    src.buffer = AC.createBuffer(1, 1, AC.sampleRate);
+    src.connect(master);
     src.start(0);
   } catch(e) {}
-  
-  keepAliveTimer = setTimeout(keepAlive, 15000);
+  keepAliveTimer = setTimeout(keepAlive, 5000);
 }
+function startKeepAlive() { stopKeepAlive(); keepAlive(); }
+function stopKeepAlive()  { if (keepAliveTimer) { clearTimeout(keepAliveTimer); keepAliveTimer = null; } }
 
-function startKeepAlive() {
-  stopKeepAlive();
-  keepAlive();
-}
-
-function stopKeepAlive() {
-  if (keepAliveTimer) { clearTimeout(keepAliveTimer); keepAliveTimer = null; }
-}
-
-function unlockAudio() {
-  if (audioUnlocked) return;
-  ensureAudio();
-  
-  // iOS herstart-trigger zonder Spotify te muten
+/* Speel geluid 'name' over 'delayMs' milliseconden (0 = nu). */
+function playSound(name, delayMs = 0) {
+  if (!AC) return;
+  const t = AC.currentTime + Math.max(0, delayMs) / 1000;
+  let node;
   try {
-    const buf = AC.createBuffer(1, 1, AC.sampleRate || 44100);
-    const src = AC.createBufferSource();
-    src.buffer = buf;
-    src.connect(AC.destination);
-    src.start(0);
-    audioUnlocked = true;
-    startKeepAlive();
-  } catch(e) {}
+    if (buffers[name]) {
+      node = AC.createBufferSource();
+      node.buffer = buffers[name];
+      node.connect(master);
+      node.start(t);
+    } else { // sample nog niet geladen → nette synth-piep als reserve
+      const [f, dur] = FALLBACK[name];
+      node = AC.createOscillator();
+      const g = AC.createGain();
+      node.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.8, t + 0.004);
+      g.gain.setValueAtTime(0.8, t + dur * 0.7);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      node.connect(g); g.connect(master);
+      node.start(t); node.stop(t + dur + 0.02);
+    }
+  } catch(e) { return; }
+  scheduled.push(node);
+  node.onended = () => { scheduled = scheduled.filter(n => n !== node); };
+}
+
+function cancelScheduled() {
+  scheduled.forEach(n => { try { n.onended = null; n.stop(); } catch(e) {} });
+  scheduled = [];
+}
+
+/* ── Geluidsplanning per fase ──────────────────────────────────
+   events = [{at: tijdstip in ms (Date.now-schaal), name, queued}]
+   De hoofdloop zet elk event ~0,5 s vooraf op de audioklok.     */
+const LOOKAHEAD_MS = 500;
+let events = [];
+
+function buildEvents(endMs, totalSec, endSound) {
+  events = [];
+  for (let k = 3; k >= 1; k--) {
+    if (k < totalSec) events.push({ at: endMs - k * 1000, name: 'tick', queued: false });
+  }
+  events.push({ at: endMs, name: endSound, queued: false });
+}
+
+function pumpEvents() {
+  if (!AC) return;
+  if (AC.state !== 'running') { wakeAudio(); return; }
+  const now = Date.now();
+  for (const ev of events) {
+    if (ev.queued) continue;
+    const dt = ev.at - now;
+    if (dt < -250) { ev.queued = true; continue; }        // te laat, overslaan
+    if (dt <= LOOKAHEAD_MS) { playSound(ev.name, dt); ev.queued = true; }
+  }
+}
+
+// Na een onderbreking loopt de audioklok niet meer gelijk: opnieuw inplannen
+function rescheduleAll() {
+  if (!isRunning) return;
+  cancelScheduled();
+  const now = Date.now();
+  events.forEach(ev => { if (ev.at > now + 50) ev.queued = false; });
+  pumpEvents();
+}
+
+function testSound() {
+  unlockAudio();
+  wakeAudio().then(() => {
+    playSound('tick', 0); playSound('tick', 1000); playSound('tick', 2000);
+    playSound('go', 3000);
+  });
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && AC) {
-    if (AC.state === 'suspended') {
-      AC.resume().catch(() => {});
-    }
-    if (isRunning) startKeepAlive();
+  if (!document.hidden) {
+    wakeAudio(); // onstatechange plant geluiden opnieuw in als het nodig is
+    if (isRunning) { startKeepAlive(); reqWake(); }
   }
 });
-
-function beep(type) {
-  ensureAudio();
-  if (!AC) return;
-  
-  // Probeer geruisloos te hervatten mocht het OS de boel hebben stilgezet
-  if (AC.state === 'suspended') { 
-    AC.resume().then(() => triggerTone(type));
-  } else {
-    triggerTone(type);
-  }
-}
-
-function triggerTone(type) {
-  const t = AC.currentTime;
-  if      (type === 'tick')   singleBeep(3500, 0.4, t, 0.07); // Volume verlaagd om muziek niet te overstemmen
-  else if (type === 'start')  singleBeep(3000, 0.5, t, 0.14);
-  else if (type === 'switch') singleBeep(1800, 0.5, t, 0.18);
-  else if (type === 'done')   singleBeep(880,  0.6, t, 1.2);
-}
-
-function singleBeep(freq, vol, startAt, dur) {
-  try {
-    const osc  = AC.createOscillator();
-    const gain = AC.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(freq, startAt);
-    
-    // Zachte overgangen om kraken te voorkomen en Spotify soepel te mixen
-    gain.gain.setValueAtTime(0.0001, startAt);
-    gain.gain.linearRampToValueAtTime(vol, startAt + 0.005);
-    gain.gain.setValueAtTime(vol, startAt + dur * 0.65);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + dur);
-    
-    osc.connect(gain);
-    gain.connect(AC.destination);
-    osc.start(startAt);
-    osc.stop(startAt + dur + 0.02);
-  } catch(e) {}
-}
 
 /* ═══════════════════════════════════════════════════════════════
    WAKE LOCK
@@ -491,8 +562,8 @@ function dropWake() {
 /* ═══════════════════════════════════════════════════════════════
    RING ANIMATION
 ═══════════════════════════════════════════════════════════════ */
-const CIRC = 2 * Math.PI * 44; 
-let ringAnim = null; 
+const CIRC = 2 * Math.PI * 44;
+let ringAnim = null;
 
 function startRingAnimation(durationSec) {
   _animateRing(0, durationSec);
@@ -547,18 +618,17 @@ function setRingColor(phase) {
 ═══════════════════════════════════════════════════════════════ */
 let loop = null;
 let isRunning   = false;
-let phase       = 'idle';   
+let phase       = 'idle';
 let curRound    = 1;
 let totalRounds = 8;
 let werkSec     = 20;
 let rustSec     = 10;
 let phaseEndTime = 0;
 let phaseTotalSec = 0;
-let lastBeepSec = -1;
 
 function readInputs() {
-  werkSec     = (parseInt(document.getElementById('werk-min').value) * 60) + parseInt(document.getElementById('werk-sec').value);
-  rustSec     = (parseInt(document.getElementById('rust-min').value) * 60) + parseInt(document.getElementById('rust-sec').value);
+  werkSec     = (parseInt(document.getElementById('werk-min').value) || 0) * 60 + (parseInt(document.getElementById('werk-sec').value) || 0);
+  rustSec     = (parseInt(document.getElementById('rust-min').value) || 0) * 60 + (parseInt(document.getElementById('rust-sec').value) || 0);
   totalRounds = parseInt(document.getElementById('rondes').value);
   if (!werkSec) werkSec = 20;
   if (!rustSec) rustSec = 10;
@@ -588,77 +658,81 @@ function showTime(sec) {
   document.getElementById('timer-display').textContent = fmt(sec);
 }
 
+// Welk geluid hoort bij het einde van de huidige fase?
+function endSoundFor(ph, round) {
+  if (ph === 'werk') return round >= totalRounds ? 'done' : 'rest';
+  return 'go';
+}
+
 let splashTimer = null;
 function runCountdown(cb) {
   const splash = document.getElementById('countdown-splash');
   const numEl  = document.getElementById('splash-num');
   splash.classList.add('visible');
-  let n = 3;
 
+  // Geluid: 3-2-1 + GO precies op de audioklok
+  const t0 = Date.now() + 150;
+  phaseEndTime = t0 + 3000;
+  phaseTotalSec = 4;
+  buildEvents(phaseEndTime, phaseTotalSec, 'go');
+  pumpEvents();
+  const pump = setInterval(pumpEvents, 50);
+
+  let n = 3;
   function tick() {
     numEl.textContent = n;
     numEl.style.animation = 'none';
     numEl.getBoundingClientRect();
     numEl.style.animation = '';
-
-    beep('tick');
-
     if (n === 0) {
+      clearInterval(pump);
       splash.classList.remove('visible');
       cb();
       return;
     }
     n--;
-    splashTimer = setTimeout(tick, 1000);
+    splashTimer = setTimeout(tick, Math.max(0, t0 + (3 - n) * 1000 - Date.now()));
   }
-  tick();
+  splashTimer = setTimeout(tick, 150);
+  runCountdown._pump = pump;
 }
 
-function beginPhase(ph, sec, round) {
+function beginPhase(ph, sec, round, startMs) {
   phase         = ph;
   curRound      = round;
   phaseTotalSec = sec;
-  phaseEndTime  = Date.now() + sec * 1000;
-  lastBeepSec   = sec + 1;
+  phaseEndTime  = (startMs || Date.now()) + sec * 1000;
+  buildEvents(phaseEndTime, sec, endSoundFor(ph, round));
 
   setRingColor(ph);
-  startRingAnimation(sec);
+  startRingAnimation((phaseEndTime - Date.now()) / 1000);
 
   if (ph === 'werk') {
     setStatus('WORK!', 'werk');
     document.getElementById('timer-display').classList.add('big');
-    beep('start');
   } else if (ph === 'rust') {
     setStatus('REST', 'rust');
     document.getElementById('timer-display').classList.remove('big');
-    beep('switch');
   }
   setRound(round, totalRounds);
   showTime(sec);
+  pumpEvents();
 }
 
 function startMainLoop() {
   clearInterval(loop);
   loop = setInterval(() => {
+    pumpEvents();
     const remaining = Math.max(0, Math.ceil((phaseEndTime - Date.now()) / 1000));
-
-    if (remaining > 0 && remaining <= 3 && remaining !== lastBeepSec) {
-      beep('tick');
-      lastBeepSec = remaining;
-    }
-
     showTime(remaining);
 
     if (remaining <= 0) {
+      const endedAt = phaseEndTime; // volgende fase sluit naadloos aan, geen drift
       if (phase === 'werk') {
-        beginPhase('rust', rustSec, curRound);
+        if (curRound >= totalRounds) finishWorkout();
+        else beginPhase('rust', rustSec, curRound, endedAt);
       } else if (phase === 'rust') {
-        const nextRound = curRound + 1;
-        if (nextRound > totalRounds) {
-          finishWorkout();
-        } else {
-          beginPhase('werk', werkSec, nextRound);
-        }
+        beginPhase('werk', werkSec, curRound + 1, endedAt);
       }
     }
   }, 50);
@@ -668,8 +742,9 @@ function finishWorkout() {
   clearInterval(loop);
   isRunning = false;
   phase = 'done';
+  events = [];
+  stopKeepAlive();
   stopRing(0);
-  beep('done');
   setStatus('DONE!', 'ready');
   setRound(totalRounds, totalRounds);
   document.getElementById('timer-display').textContent = 'DONE';
@@ -692,7 +767,8 @@ function btnState(state) {
 }
 
 function onStart() {
-  unlockAudio();  
+  isRunning = true;
+  unlockAudio();
   readInputs();
 
   document.getElementById('settings').classList.add('hidden');
@@ -700,24 +776,39 @@ function onStart() {
   btnState('running');
   reqWake();
 
-  isRunning = true;
   curRound = 1;
   setRound(1, totalRounds);
   setStatus('GET READY', 'ready');
   stopRing(1);
 
-  runCountdown(() => {
-    beginPhase('werk', werkSec, 1);
-    startMainLoop();
+  wakeAudio().then(() => {
+    if (!isRunning) return;
+    runCountdown(() => {
+      const start = phaseEndTime; // exact moment van de GO-piep
+      beginPhase('werk', werkSec, 1, start);
+      startMainLoop();
+    });
   });
 }
 
-let pausedOffset = null; 
+let pausedOffset = null;
+let pausedRemainingMs = 0;
+
+function stopCountdown() {
+  clearTimeout(splashTimer);
+  clearInterval(runCountdown._pump);
+  document.getElementById('countdown-splash').classList.remove('visible');
+}
 
 function onPause() {
+  const inCountdown = document.getElementById('countdown-splash').classList.contains('visible');
   clearInterval(loop);
-  clearTimeout(splashTimer);
-  document.getElementById('countdown-splash').classList.remove('visible');
+  stopCountdown();
+  cancelScheduled();
+  stopKeepAlive();
+  if (inCountdown) { onStop(); return; }
+
+  pausedRemainingMs = Math.max(1000, phaseEndTime - Date.now());
 
   const track = document.getElementById('ring-track');
   const glow  = document.getElementById('ring-glow');
@@ -732,32 +823,31 @@ function onPause() {
   isRunning = false;
   dropWake();
   setStatus('PAUSED', phase);
-  document.getElementById('settings').classList.remove('hidden');
   btnState('paused');
 }
 
 function onResume() {
-  unlockAudio();
-  document.getElementById('settings').classList.add('hidden');
   isRunning = true;
+  unlockAudio();
   reqWake();
 
-  const remaining = Math.max(1, Math.ceil((phaseEndTime - Date.now()) / 1000));
-  phaseEndTime = Date.now() + remaining * 1000;
-
-  resumeRingAnimation(remaining);
+  phaseEndTime = Date.now() + pausedRemainingMs;
+  buildEvents(phaseEndTime, pausedRemainingMs / 1000, endSoundFor(phase, curRound));
+  resumeRingAnimation(pausedRemainingMs / 1000);
 
   if (phase === 'werk') setStatus('WORK!', 'werk');
   else if (phase === 'rust') setStatus('REST', 'rust');
 
   btnState('running');
+  wakeAudio().then(pumpEvents);
   startMainLoop();
 }
 
 function onStop() {
   clearInterval(loop);
-  clearTimeout(splashTimer);
-  document.getElementById('countdown-splash').classList.remove('visible');
+  stopCountdown();
+  cancelScheduled();
+  events = [];
   isRunning = false;
   phase = 'idle';
   stopKeepAlive();
@@ -779,16 +869,33 @@ function reset() {
   btnState('idle');
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   VISIBILITY — wake lock recovery
-═══════════════════════════════════════════════════════════════ */
-document.addEventListener('visibilitychange', async () => {
-  if (!document.hidden && isRunning) {
-    await reqWake();
-  }
-});
-
 reset();
+
+/* ═══════════════════════════════════════════════════════════════
+   AUTOMATISCH UPDATEN
+   Nieuwe versie op GitHub → bij openen van de app meteen actief.
+   Tijdens een workout wordt nooit herladen.
+═══════════════════════════════════════════════════════════════ */
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(reg => {
+      const check = () => { if (!isRunning) reg.update().catch(() => {}); };
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+      setInterval(check, 30 * 60 * 1000);
+    }).catch(() => {});
+  });
+  let refreshing = false;
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) { hadController = true; return; } // eerste installatie
+    if (refreshing) return;
+    const doReload = () => { refreshing = true; location.reload(); };
+    if (!isRunning) doReload();
+    else { // wacht tot de workout klaar/gestopt is
+      const wait = setInterval(() => { if (!isRunning) { clearInterval(wait); doReload(); } }, 2000);
+    }
+  });
+}
 </script>
 </body>
 </html>
